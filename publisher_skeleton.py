@@ -5,9 +5,13 @@ import urllib3
 from wechatpy import WeChatClient
 from wechatpy.exceptions import WeChatClientException
 from dotenv import load_dotenv
+from bs4 import BeautifulSoup # Import BeautifulSoup for HTML parsing
 
 # 禁用不安全请求警告（在使用代理且 verify=False 时）
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# 解决网络连接问题：排除对微信 API 和 Kimi API 的代理
+os.environ["NO_PROXY"] = "api.moonshot.cn,api.weixin.qq.com"
 
 # 加载环境变量
 load_dotenv()
@@ -23,15 +27,12 @@ class WeChatPublisher:
 
     def upload_image_from_url(self, image_url):
         """从 URL 下载图片并上传到微信素材库，返回 media_id"""
-        proxies = {
-            "http": os.getenv("HTTP_PROXY") or "http://127.0.0.1:7890",
-            "https": os.getenv("HTTPS_PROXY") or "http://127.0.0.1:7890"
-        }
+        proxies = None
 
         image_file = None
         try:
             print(f"   📸 正在下载图片: {image_url}")
-            response = requests.get(image_url, proxies=proxies, timeout=15, verify=False)
+            response = requests.get(image_url, timeout=15, verify=False)
             if response.status_code == 200:
                 from io import BytesIO
                 image_file = BytesIO(response.content)
@@ -125,44 +126,76 @@ class WeChatPublisher:
 
 def publish_folder_to_wechat(folder_path):
     """将生成的文件夹内容同步到微信草稿箱"""
-    article_path = os.path.join(folder_path, "article.md")
+    # 优先检查 article.html，如果不存在则检查 article.md
+    article_html_path = os.path.join(folder_path, "article.html")
+    article_md_path = os.path.join(folder_path, "article.md")
     meta_path = os.path.join(folder_path, "meta.json")
 
-    if not os.path.exists(article_path) or not os.path.exists(meta_path):
-        print(f"错误: 在 {folder_path} 未找到文章或元数据。")
+    final_html_content = ""
+    if os.path.exists(article_html_path):
+        with open(article_html_path, "r", encoding="utf-8") as f:
+            final_html_content = f.read()
+        print(f"✅ 检测到 HTML 格式文章: {article_html_path}")
+    elif os.path.exists(article_md_path):
+        with open(article_md_path, "r", encoding="utf-8") as f:
+            markdown_content = f.read()
+        publisher = WeChatPublisher()
+        final_html_content = publisher.markdown_to_html(markdown_content)
+        print(f"✅ 检测到 Markdown 格式文章，并已转换为 HTML: {article_md_path}")
+    else:
+        print(f"错误: 在 {folder_path} 未找到文章文件 (article.html 或 article.md)。")
+        return
+
+    if not os.path.exists(meta_path):
+        print(f"错误: 在 {folder_path} 未找到元数据文件 (meta.json)。")
         return
 
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
     
-    with open(article_path, "r", encoding="utf-8") as f:
-        markdown_content = f.read()
-
     publisher = WeChatPublisher()
     
     print(f"🚀 开始同步文章: {meta['topic']}")
 
     # 1. 处理封面图（微信草稿必须有封面图 thumb_media_id）
-    # 尝试从元数据中获取第一张图片作为封面
     thumb_media_id = None
+    cover_url = None
+
+    # 尝试从 meta.json 的 used_urls 获取封面图
     if 'used_urls' in meta and meta['used_urls']:
         cover_url = meta['used_urls'][0]
+        print(f"📸 尝试从 meta.json 获取封面图: {cover_url}")
+    
+    # 如果 meta.json 中没有，尝试从 HTML 内容中提取第一个图片作为封面
+    if not cover_url and final_html_content:
+        soup = BeautifulSoup(final_html_content, 'html.parser')
+        first_img = soup.find('img')
+        if first_img and first_img.get('src'):
+            cover_url = first_img['src']
+            print(f"📸 尝试从 HTML 内容中提取封面图: {cover_url}")
+
+    if cover_url:
         print(f"📸 正在上传封面图...")
         thumb_media_id, _ = publisher.upload_image_from_url(cover_url)
     
     if not thumb_media_id:
-        print("⚠️ 未能获取封面图 media_id，请检查网络或图片 URL。")
-        return
+        print("⚠️ 未能获取封面图 media_id，将尝试使用默认封面或跳过。")
+        # 这里不再直接返回，而是让 upload_image_from_url 内部处理默认封面逻辑
+        # 如果默认封面也失败，thumb_media_id 仍为 None，后续创建草稿会失败
+        thumb_media_id, _ = publisher.upload_image_from_url(None) # 传入 None 触发默认封面逻辑
+        if not thumb_media_id:
+            print("❌ 最终未能获取到有效的封面图 media_id，无法创建草稿。")
+            return
 
-    # 2. 转换内容为 HTML
-    print(f"📝 正在转换格式...")
-    html_content = publisher.markdown_to_html(markdown_content)
-
+    # 2. 转换内容为 HTML (如果之前是 Markdown 已经转换，这里直接使用 final_html_content)
+    # 如果是爆款模式直接生成 HTML，则 final_html_content 已经是 HTML
+    # 如果是 Markdown 模式，final_html_content 已经通过 markdown_to_html 转换
+    
     # 3. 创建草稿
     print(f"📤 正在提交至微信草稿箱...")
     result = publisher.create_draft(
         title=meta['topic'],
-        content=html_content,
+        content=final_html_content, # 使用最终的 HTML 内容
         thumb_media_id=thumb_media_id,
         digest=meta.get('abstract', '')
     )
